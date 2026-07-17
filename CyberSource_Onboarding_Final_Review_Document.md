@@ -41,6 +41,7 @@ All CyberSource logic lives in Java. Node has no CyberSource DB tables. P12 cert
 ---
 
 ## 4. Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     participant Node as Node API
@@ -49,19 +50,20 @@ sequenceDiagram
     participant DB as PostgreSQL DB
 
     Node->>Java: POST /cybersource/onboard/merchant
-    Java->>DB: Check not already onboarded, INSERT boarding record
-    Java->>DB: Load P12 config from cybersource_merchant_config
-    Java->>Java: buildApiClient - JWT auth with P12
+    Java->>DB: Check not already onboarded
+    Java->>DB: INSERT boarding record as PENDING
+    Java->>DB: Load P12 config from merchant_config
+    Java->>Java: buildApiClient with JWT and P12
 
-    Java->>CS: POST /boarding/v1/registrations type=MERCHANT
-    CS-->>Java: merchantOrgId, registrationId, SUCCESS
-    Java->>DB: UPDATE boarding step=MERCHANT_ORG_CREATED
+    Java->>CS: POST /boarding/v1/registrations MERCHANT
+    CS-->>Java: merchantOrgId + registrationId + SUCCESS
+    Java->>DB: UPDATE boarding step MERCHANT_ORG_CREATED
 
-    Java->>CS: POST /boarding/v1/registrations type=TRANSACTING
-    CS-->>Java: transactingOrgId, SUCCESS
-    Java->>DB: UPDATE boarding step=COMPLETE, status=ACTIVE
-    Java->>DB: Save cs_org_id + cs_transacting_org_id to merchant_config
-    Java->>DB: Log both calls to cybersource_transaction_log
+    Java->>CS: POST /boarding/v1/registrations TRANSACTING
+    CS-->>Java: transactingOrgId + SUCCESS
+    Java->>DB: UPDATE boarding step COMPLETE status ACTIVE
+    Java->>DB: Save org IDs to merchant_config
+    Java->>DB: Log both calls to transaction_log
 
     Java-->>Node: 201 Created with orgIds and status
 ```
