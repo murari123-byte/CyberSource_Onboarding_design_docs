@@ -49,22 +49,23 @@ sequenceDiagram
     participant DB as PostgreSQL DB
 
     Node->>Java: POST /cybersource/onboard/merchant
-    Java->>DB: Check not already onboarded; INSERT boarding record (PENDING)
+    Java->>DB: Check not already onboarded, INSERT boarding record
     Java->>DB: Load P12 config from cybersource_merchant_config
-    Java->>Java: buildApiClient() — JWT auth with P12
+    Java->>Java: buildApiClient - JWT auth with P12
 
-    Java->>CS: POST /boarding/v1/registrations (type=MERCHANT)
+    Java->>CS: POST /boarding/v1/registrations type=MERCHANT
     CS-->>Java: merchantOrgId, registrationId, SUCCESS
-    Java->>DB: UPDATE boarding (step=MERCHANT_ORG_CREATED)
+    Java->>DB: UPDATE boarding step=MERCHANT_ORG_CREATED
 
-    Java->>CS: POST /boarding/v1/registrations (type=TRANSACTING)
+    Java->>CS: POST /boarding/v1/registrations type=TRANSACTING
     CS-->>Java: transactingOrgId, SUCCESS
-    Java->>DB: UPDATE boarding (step=COMPLETE, status=ACTIVE)
-    Java->>DB: INSERT/UPDATE cybersource_merchant_config (cs_org_id, cs_transacting_org_id)
+    Java->>DB: UPDATE boarding step=COMPLETE, status=ACTIVE
+    Java->>DB: Save cs_org_id + cs_transacting_org_id to merchant_config
     Java->>DB: Log both calls to cybersource_transaction_log
 
-    Java-->>Node: 201 Created (orgIds, status)
+    Java-->>Node: 201 Created with orgIds and status
 ```
+
 ---
 
 ## 5. CyberSource Org Hierarchy & Two API Calls
@@ -130,6 +131,7 @@ public InlineResponse2002 getRegistrationStatus(
     return new MerchantBoardingApi(apiClient).getRegistration(registrationId);
 }
 ```
+
 ---
 
 ## 7. API Endpoints
