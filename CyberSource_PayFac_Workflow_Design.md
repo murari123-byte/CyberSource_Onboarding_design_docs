@@ -1,0 +1,596 @@
+# CyberSource PayFac Workflow Design — TilliPay
+---
+## 1. Summary
+
+TilliPay is expanding its Payment Facilitator (PayFac) model to include **CyberSource** alongside the existing **Fiserv IPG** gateway. The existing KYC onboarding flow (test mode → live mode) is built around IPG. This document defines the equivalent PayFac workflow for CyberSource — how merchants are boarded, verified, activated, and settled.
+
+**Core concept:** TilliPay holds a single parent account (`monay_sandbox` in sandbox, `monay_production` or equivalent in production) with CyberSource. Sub-merchants are created programmatically under this parent using the Boarding API. Payments are processed using TilliPay's portfolio-level credentials with the `v-c-merchant-id` header routing transactions to the correct merchant.
+
+**Gateway selection:** The system must allow merchants to choose whether to use the **IPG(fiserv) flow** or the **CyberSource flow** during onboarding. Both flows share the same KYC/KYB process but diverge at the boarding step.
+
+**Test → Live pattern:** The same boarding APIs are called **twice**:
+1. **Test mode** — structural and transacting MIDs created with `_test` appended (e.g., `merchant_001_test`)
+2. **Live mode** — after all KYC + Persona checks pass, the same structure is created **without** `_test` (e.g., `merchant_001`)
+
+> Once a name is used in test, it **cannot** be reused in production. Test and production names must be different.
+---
+
+## 2. Organization Hierarchy
+
+### Structure 
+```
+monay_sandbox (Parent ORG )
+  │
+  ├── merchant_a_structural_test (Structural MID — groups a merchant)
+  │     ├── merchant_a_branch1_test (Transacting MID — Branch 1)
+  │     ├── merchant_a_branch2_test (Transacting MID — Branch 2)
+  │     └── merchant_a_branch3_test (Transacting MID — Branch 3)
+  │
+  └── merchant_b_structural_test (Structural MID — another merchant)
+        └── merchant_b_branch1_test (Transacting MID — single branch)
+```
+
+### Three Organization Types
+
+| Type | Purpose | When to Use |
+|----|----|----|
+| `structural` | Groups a merchant's transacting MIDs | One per merchant — created first |
+| `transacting` | Processes actual payments | One per branch/location — created under structural |
+| `merchant` | Generic merchant org | TilliPay will mostly NOT use this type |
+
+### Rules 
+
+- **Always create structural MID first**, then transacting MID(s) under it
+- **Do NOT create transacting MID directly under `monay_sandbox`** — this is not recommended
+- One merchant can have **multiple branches** = multiple transacting MIDs under one structural MID
+- Each transacting MID differentiates payments for that branch
+- **Payments API uses the transacting MID** (via `v-c-merchant-id` header)
+
+### Sandbox vs Production
+
+| Attribute | Sandbox | Production |
+|---|---|---|
+| Parent Org ID | `monay_sandbox` | `monay_production` (TBD) |
+| Naming | Append `_test` (e.g., `merchant_a_structural_test`) | Remove `_test` (e.g., `merchant_a_structural`) |
+| API Host | `apitest.cybersource.com` | `api.cybersource.com` |
+| P12 Certificate | Sandbox cert | Production cert (separate) |
+| Card Numbers | Test cards only | Real cards |
+| Settlement | No real fund movement | Real fund movement |
+---
+
+## 3. Merchant Onboarding Lifecycle
+
+### End-to-End Flow
+```
+Step 1: Merchant Signup
+  │  System: reactjs_gps (Portal UI)
+  │  Merchant registers and selects gateway: IPG or CyberSource
+  │
+  ▼
+Step 2: KYC Data Collection
+  │  System: nodejs_gps
+  │  API: POST /v1/kyc/boarding
+  │  Collects: Business info, owner info, bank details, contact info
+  │
+  ▼
+Step 3: Bank Details Tokenization
+  │  System: tilligps_java → Enigma Vault
+  │  Chain: apiKeyGeneration → loginToGPS → generate_ach_token
+  │
+  ▼
+Step 4: KYB Verification (Persona)
+  │  System: Persona (other team)
+  │  Input: Business docs, owner identity, EIN
+  │  Output: PASS / FAIL
+  │  Gate: Boarding CANNOT proceed until Persona returns PASS
+  │
+  ▼
+Step 5: BOARDING — Test Mode (after Persona PASS)
+  │  System: tilligps_java
+  │  API: POST /cybersource/onboard/merchant
+  │  Parent: monay_sandbox
+  │  All names appended with _test
+  │
+  │  Call A: Create Structural MID
+  │    Endpoint: POST /onboarding/v2/organizations
+  │    Type: structural
+  │    Name: {merchant_name}_structural_test
+  │    Parent: monay_sandbox
+  │
+  │  Call B: Create Transacting MID
+  │    Endpoint: POST /onboarding/v2/organizations
+  │    Type: transacting
+  │    Name: {merchant_name}_branch1_test
+  │    Parent: structural MID from Call A
+  │
+  │  Call C: Activate Structural MID
+  │    Endpoint: PATCH /onboarding/v2/organizations/{structural_mid}
+  │    Body: { "organizationInformation": { "status": "ACTIVE" } }
+  │
+  │  Call D: Activate Transacting MID
+  │    Endpoint: PATCH /onboarding/v2/organizations/{transacting_mid}
+  │    Body: { "organizationInformation": { "status": "ACTIVE" } }
+  │
+  ▼
+Step 6: Poll / Verify Status
+  │  System: tilligps_java / tillipay_jobs (cron)
+  │  API: GET /onboarding/v2/organizations/{organizationId}
+  │  List all: GET /onboarding/v2/organizations?parentOrganizationId=monay_sandbox&offset=0&limit=100
+  │  Verify: status → ACTIVE
+  │
+  ▼
+Step 7: Store Merchant Config (To Be Implemented)
+  │  System: tilligps_java
+  │  Stores: csOrgId, csTransactingOrgId in cybersource_merchant_config
+  │  Inherits: P12 credentials from parent (Meta Key)
+  │
+  ▼
+Step 8: Merchant can process payments
+     Payments via: POST /pts/v2/payments
+     Header: v-c-merchant-id = {transacting_mid}
+
+═══════════════════════════════════════════════════════════
+  PRODUCTION TRANSITION (future — when moving to production)
+═══════════════════════════════════════════════════════════
+
+  Same 4 boarding API calls (A, B, C, D) repeated but:
+  - Parent: monay_production/TBD (production parent org)
+  - Names WITHOUT _test suffix
+  - Host: api.cybersource.com (not apitest)
+  - Production P12 certificate
+
+  Call A: POST /onboarding/v2/organizations → {merchant_name}_structural
+  Call B: POST /onboarding/v2/organizations → {merchant_name}_branch1
+  Call C: PATCH /onboarding/v2/organizations/{structural_mid} → ACTIVE
+  Call D: PATCH /onboarding/v2/organizations/{transacting_mid} → ACTIVE
+
+  Result: Merchant processes REAL transactions with real cards and settlement
+```
+
+### Boarding API Calls Per Mode (v2)
+
+Each boarding (test or live) requires **4 API calls** in sequence:
+
+| | Call A — Create Structural | Call B — Create Transacting | Call C — Activate Structural | Call D — Activate Transacting |
+|----|----|----|----|----|
+| **Method** | POST | POST | PATCH | PATCH |
+| **Endpoint** | `/onboarding/v2/organizations` | `/onboarding/v2/organizations` | `/onboarding/v2/organizations/{id}` | `/onboarding/v2/organizations/{id}` |
+| **Type** | `structural` | `transacting` | — | — |
+| **Parent** | `monay_sandbox` | Structural MID from Call A | — | — |
+| **Name** | `{merchant}_structural_test` | `{merchant}_branch1_test` | — | — |
+| **Products** | Not included | Included (payments, tokenManagement) | — | — |
+| **Body** | organizationInformation + boardingPackageId | organizationInformation + boardingPackageId + products[] | `{ status: "ACTIVE" }` | `{ status: "ACTIVE" }` |
+| **Result** | Creates grouping org (PENDING) | Creates payment-processing org (PENDING) | Structural goes ACTIVE | Transacting goes ACTIVE |
+
+### Sample Request Bodies (from Partner Boarding Guide)
+
+**Call A — Create Structural MID:**
+```json
+{
+  "organizationInformation": {
+    "parentOrganizationId": "monay_sandbox",
+    "type": "structural",
+    "businessInformation": {
+      "name": "{merchant_name}_structural_test"
+    }
+  },
+  "boardingPackageId": "{boarding_package_id}"
+}
+```
+
+**Call B — Create Transacting MID:**
+```json
+{
+  "organizationInformation": {
+    "parentOrganizationId": "{structural_mid_from_call_A}",
+    "type": "transacting",
+    "businessInformation": {
+      "name": "{merchant_name}_branch1_test",
+      "doingBusinessAs": "{dba_name}",
+      "address": {
+        "country": "US",
+        "administrativeArea": "CA",
+        "locality": "San Francisco",
+        "postalCode": "94105",
+        "street1": "123 Main St"
+      },
+      "merchantCategoryCode": "5999"
+    }
+  },
+  "boardingPackageId": "{boarding_package_id}",
+  "contactInformation": [
+    {
+      "firstName": "{contact_first}",
+      "lastName": "{contact_last}",
+      "email": "{contact_email}",
+      "phoneNumber": "{contact_phone}"
+    }
+  ],
+  "products": {
+    "payments": {
+      "cardProcessing": {
+        "currencies": {
+          "USD": {}
+        }
+      }
+    },
+    "payerAuthentication": {
+      "configurations": {}
+    },
+    "tokenManagement": {
+      "configurations": {}
+    }
+  }
+}
+```
+
+**Calls C & D — Activate MID:**
+```json
+{
+  "organizationInformation": {
+    "status": "ACTIVE"
+  }
+}
+```
+
+### IPG vs CyberSource Gateway Selection
+
+| Aspect | IPG (Fiserv) — Existing | CyberSource — New |
+|----|----|----|
+| PayFac model | TilliPay is PayFac on IPG | TilliPay is PayFac on CyberSource |
+| Boarding | Manual credentials | Programmatic via Boarding API |
+| Test mode trigger | After KYC step 1 | After KYC step 1 |
+| Live mode trigger | After full KYC + approval | After full KYC + Persona PASS |
+| Payment API | Fiserv IPG endpoints | CyberSource `/pts/v2/payments` |
+
+The merchant's gateway choice determines which boarding flow is triggered at Step 5.
+---
+
+## 4. KYB Dependency Flow
+
+### Flow
+```
+                    ┌─────────────────┐
+                    │  Merchant Signs │
+                    │      Up         │
+                    └────────┬────────┘
+                             │
+                    ┌────────▼────────┐
+                    │  KYC Collection │
+                    │  (TilliPay)     │
+                    └────────┬────────┘
+                             │
+              ┌──────────────┼─────────────┐
+              │              │             │
+     ┌────────▼───┐  ┌───────▼──────┐  ┌───▼──────────┐
+     │  Business  │  │  Owner /     │  │  Bank Account │
+     │  Info      │  │  Principal   │  │  Details      │
+     └────────┬───┘  └───────┬──────┘  └───┬──────────┘
+              │              │              │
+              │              │       ┌──────▼──────┐
+              │              │       │ Enigma Vault │
+              │              │       │ Tokenization │
+              │              │       └──────┬──────┘
+              │              │              │
+              └──────┬───────┴──────────────┘
+                     │
+            ┌────────▼────────┐
+            │  Persona KYB    │
+            └────────┬────────┘
+                     │
+             ┌───────┴───────┐
+             │               │
+      ┌──────▼──┐     ┌──────▼──┐
+      │  PASS   │     │  FAIL   │
+      └──────┬──┘     └──────┬──┘
+             │               │
+   ┌─────────▼──────┐  ┌─────▼────────┐
+   │ BOARDING       │  │ Notify       │
+   │ (Structural +  │  │ Merchant     │
+   │  Transacting   │  │ (rejected)   │
+   │  MIDs)         │  │              │
+   └─────────┬──────┘  └──────────────┘
+             │
+   ┌─────────▼──────┐
+   │ Merchant can   │
+   │ process        │
+   │ payments       │
+   └────────────────┘
+```
+
+### What Gates What
+
+| Gate | What Must Complete | What It Unlocks |
+|-----|-----|-----|
+| KYC data collection | Business name, address, MCC, contact, owner info | Persona KYB verification |
+| Bank details tokenization | Enigma Vault tokenization | Bank account stored for settlement |
+| Persona KYB PASS | Business verification, owner identity | CyberSource boarding |
+| Structural MID created | Call A success | Transacting MID creation (Call B) |
+| Transacting MID created | Call B success | Activation (Calls C, D) |
+| MIDs activated | Calls C, D success | Payment processing |
+
+### Data Mapping: KYC → CyberSource Boarding
+
+| Collected at KYC | Maps to CyberSource Boarding Field |
+|---|---|
+| Business legal name | `businessInformation.name` |
+| DBA name | `businessInformation.doingBusinessAs` |
+| Business address | `businessInformation.address` (country, administrativeArea, locality, postalCode, street1) |
+| MCC code | `businessInformation.merchantCategoryCode` |
+| Contact first/last name | `contactInformation[].firstName`, `lastName` |
+| Contact email | `contactInformation[].email` |
+| Contact phone | `contactInformation[].phoneNumber` |
+| EIN / Tax ID | Used by Persona, not directly in boarding payload |
+| Owner SSN, DOB | Used by Persona, not in v2 boarding payload |
+| Bank account/routing | Tokenized via Enigma; used for settlement, not in boarding payload |
+
+## 5. Settlement Workflow
+
+### Flow
+```
+┌──────────┐     ┌──────────┐     ┌──────────────┐     ┌───────────┐
+│ Customer │────▶│ Authorize│────▶│ Capture     │────▶│ Batch     │
+│ Payment  │     │ (201)    │     │ (201)        │     │ Close     │
+└──────────┘     └──────────┘     └──────────────┘     └─────┬─────┘
+                                                             │
+                                                    ┌────────▼────────┐
+                                                    │ Processor       │
+                                                    │ Settlement      │
+                                                    │ (Chase/Elavon/  │
+                                                    │  Fiserv)        │
+                                                    └────────┬────────┘
+                                                             │
+                                                    ┌────────▼────────┐
+                                                    │ Funds arrive in │
+                                                    │ TilliPay Master │
+                                                    │ Settlement Acct │
+                                                    └────────┬────────┘
+                                                             │
+                                                    ┌────────▼────────┐
+                                                    │ TilliPay Splits │
+                                                    │ Funds Per       │
+                                                    │ Merchant        │
+                                                    │ - Deduct fees   │
+                                                    │ - Deduct comm.  │
+                                                    └────────┬────────┘
+                                                             │
+                                                    ┌────────▼────────┐
+                                                    │ Payout to       │
+                                                    │ Merchant Bank   │
+                                                    │ (via tokenized  │
+                                                    │  bank details)  │
+                                                    └─────────────────┘
+```
+
+### Transaction Lifecycle
+```
+AUTHORIZED ──▶ CAPTURED ──▶ SETTLED ──▶ PAID OUT
+     │              │
+     ▼              ▼
+  VOIDED        REFUNDED
+ (pre-capture)  (post-capture, partial or full)
+```
+
+### Payment APIs (All Tested and Working)
+
+| Operation | API | Status |
+|---|---|---|
+| Authorize | `POST /pts/v2/payments` | 201 — Working |
+| Capture | `POST /pts/v2/payments/{id}/captures` | 201 — Working |
+| Void | `POST /pts/v2/payments/{id}/voids` | 201 — Working |
+| Refund | `POST /pts/v2/payments/{id}/refunds` | 201 — Working |
+| Reversal | `POST /pts/v2/payments/{id}/reversals` | 201 — Working |
+| Credit | `POST /pts/v2/credits` | 201 — Working |
+
+### How Payments Work (Meta Key / On-Behalf-Of)
+
+TilliPay uses a single portfolio credential for all merchants:
+```
+POST /pts/v2/payments
+  Auth: TilliPay portfolio P12 (JWT)
+  Header: v-c-merchant-id = {transacting_mid}
+  → CyberSource routes payment to the correct merchant
+```
+The transacting MID is the one created during boarding (e.g., `merchant_a_branch1_test` in sandbox). Each branch has its own transacting MID to differentiate payments.
+
+### PayFac Settlement Responsibilities
+
+| Responsibility | Details |
+|---|---|
+| Receive aggregated funds | From processor into TilliPay master settlement account |
+| Track per-merchant transactions | Via `cybersource_transaction_log` — each transaction tagged with merchant's transacting MID |
+| Calculate fees/commissions | TilliPay deducts its cut per transaction |
+| Split and distribute | Payout to each merchant's bank account (tokenized via Enigma) |
+| Handle refunds/chargebacks | Deduct from future merchant payouts |
+| Reporting | Merchant dashboard: transactions, settlements, payouts |
+| Reconciliation | Match CyberSource settlement reports with internal records |
+
+### Settlement Timing
+
+| Event | Timeline |
+|---|---|
+| Authorization | Immediate |
+| Capture | Same day or at fulfillment |
+| Batch close | End of day (automatic) |
+| Processor settlement | T+1 business day |
+| Funds in TilliPay account | T+1 to T+2 business days |
+| Merchant payout | T+2 to T+3 business days (configurable) |
+---
+
+## 6. Merchant Activation Process
+
+### Flow
+```
+┌───────────────────────────────────────────┐
+│         CyberSource Boarding API          │
+│  Call A: Create Structural MID            │
+│    POST /onboarding/v2/organizations      │
+│  Call B: Create Transacting MID           │
+│    POST /onboarding/v2/organizations      │
+└─────────────────┬─────────────────────────┘
+                  │
+                  ▼
+         Status: PENDING
+                  │
+                  ▼
+    ┌─────────────────────────────────────┐
+    │ Activate MIDs                       │
+    │ PATCH /onboarding/v2/               │
+    │ organizations/{id}                  │
+    │ Body: { status: "ACTIVE" }          │
+    └─────────────────┬───────────────────┘
+                  │
+                  ▼
+    ┌─────────────────────────┐
+    │ Verify status           │
+    │ GET /onboarding/v2/     │
+    │ organizations/{id}      │◀──── tillipay_jobs (cron)
+    └────────────┬────────────┘
+                 │
+        ┌────────┴────────┐
+        │                 │
+   ┌────▼────┐      ┌────▼────┐
+   │ SUCCESS │      │ FAILED  │
+   └────┬────┘      └────┬────┘
+        │                 │
+        ▼                 ▼
+  ┌───────────────┐  ┌──────────────┐
+  │ Store config  │  │ Notify admin │
+  │ in DB         │  │ + merchant   │
+  └───────┬───────┘  └──────────────┘
+          │
+          ▼
+  ┌───────────────────────────────┐
+  │ Store Merchant Config (new)   │
+  │ - csOrgId = structural MID    │
+  │ - csTransactingOrgId =        │
+  │   transacting MID             │
+  │ - P12 creds inherited from    │
+  │   parent (Meta Key)           │
+  │ - environment = SANDBOX       │
+  └───────────┬───────────────────┘
+              │
+              ▼
+  ┌───────────────────────────────┐
+  │ Post-Activation Checklist     │
+  │ ☐ Merchant config in DB       │
+  │ ☐ Test transaction verified   │
+  │ ☐ TRID assigned (manual)      │
+  │ ☐ MLE key provisioned (EBC)   │
+  └───────────┬───────────────────┘
+              │
+              ▼
+      Merchant is LIVE
+```
+
+### Activation via v2 API (if using Partner Boarding Guide endpoint)
+```
+PATCH /onboarding/v2/organizations/{organizationId}
+```
+```json
+{
+  "organizationInformation": {
+    "status": "ACTIVE"
+  }
+}
+```
+
+### What Should Happen at Activation (To Be Implemented)
+
+The activation flow needs to be built as a new service:
+1. Call `PATCH /onboarding/v2/organizations/{id}` with `{ "organizationInformation": { "status": "ACTIVE" } }` for both structural and transacting MIDs
+2. Poll CyberSource via `GET /onboarding/v2/organizations/{id}` to verify status
+3. On `ACTIVE` → store merchant config in `cybersource_merchant_config` table (csOrgId, csTransactingOrgId)
+4. Inherit P12 credentials from parent config (Meta Key — merchant never needs own keys)
+5. Merchant can now process payments
+
+### Manual Steps (Not Automatable)
+
+| Item | How | Who |
+|---|---|---|
+| TRID assignment | Request via Visa Client Services | Sriram / Visa |
+| MLE key provisioning | Via EBC at transacting-MID level | Sriram / Visa |
+| Amex SE Number | Manual Amex process | Sriram / Visa |
+| Boarding package configuration | Via EBC or Visa Client Services | Sriram / Visa |
+| Production parent org creation | Visa provisions `monay_production` (or equivalent) | Visa Client Services |
+
+### Test → Live Transition 
+
+The same APIs are called **twice** — this is the core PayFac pattern for CyberSource:
+
+| | Test Mode | Live Mode |
+|---|---|---|
+| **When** | After Persona PASS | After full KYC + Persona PASS + approval |
+| **Parent Org** | `monay_sandbox` | `monay_production` (TBD) |
+| **Structural MID name** | `{merchant}_structural_test` | `{merchant}_structural` |
+| **Transacting MID name** | `{merchant}_branch1_test` | `{merchant}_branch1` |
+| **Can process payments** | Yes — test cards only | Yes — real cards |
+| **Settlement** | No real funds | Real fund movement |
+---
+
+## 7. Boarding API — Current Status
+
+### Two API Approaches Found
+
+| | BRS API (v1) | VAP Onboarding API (v2) |
+|---|---|---|
+| **Endpoint** | `POST /boarding/v1/registrations/{parentOrgId}` | `POST /onboarding/v2/organizations` |
+| **Reference** | CyberSource REST SDK | Partner Boarding Guide PDF |
+| **Auth** | JWT with P12 certificate only | HTTP Signature or JWT |
+| **Body format** | `registrationInformation` + `organizationInformation` + `productInformation` | `organizationInformation` + `boardingPackageId` + `products[]` |
+| **Implementation** | Not implemented | To be implemented (recommended) |
+
+### API Testing Results
+
+| API | Endpoint | Result | Issue |
+|---|---|---|---|
+| Board merchant (v2) | `POST /onboarding/v2/organizations` | 400 Bad Request | Generic error — likely invalid `boardingPackageId` or endpoint not provisioned |
+| Board merchant (v1) | `POST /boarding/v1/registrations` | 401 Auth Failure | Requires JWT/P12 auth; Postman uses HTTP Signature |
+---
+
+## 8. Implementation Plan — CyberSource Onboarding 
+
+> **Note:**  All onboarding-related code listed below needs to be built from scratch using the v2 Boarding API from the Partner Boarding Guide.
+
+### Files To Be Created
+
+| File | Purpose | Status |
+|---|---|---|
+| `CyberSourceOnboardingController.java` | `POST /cybersource/onboard/merchant`, `GET /cybersource/onboard/status/{id}` | To be created |
+| `CyberSourceOnboardingService.java` | `onboardMerchant()`, `getOnboardingStatus()`, `storeMerchantConfig()` | To be created |
+| `CyberSourceOnboardingClient.java` | v2 Boarding API calls — create org, activate org, get status | To be created |
+| `CyberSourceOnboardingPayloadMapper.java` | Maps KYC data → v2 boarding request body | To be created |
+| `MerchantOnboardingRequest.java` | Input DTO for onboarding endpoint | To be created |
+| `MerchantOnboardingResponse.java` | Output DTO with structural/transacting MID info | To be created |
+| `CyberSourceMerchantBoardingEntity.java` | Boarding record persistence (tracks lifecycle) | To be created |
+
+### Existing Files (Already in Codebase — Payment Processing Only)
+
+| File | Purpose | Status |
+|---|---|---|
+| `CyberSourceApiClient.java` | Payment processing (`processPayment()`, `refundPayment()`, etc.), JWT/P12 auth via `buildApiClient()` | Exists (payments only) |
+| `CyberSourceMerchantConfigEntity.java` | Merchant credentials storage | Exists |
+| `nodejs_gps/src/routes/boarding/index.js` | Node boarding routes (KYC data collection) | Exists |
+| `nodejs_gps/src/modules/boarding/boarding.service.js` | Node boarding service | Exists |
+
+### Key Implementation Decisions
+
+| Decision | Approach |
+|---|---|
+| **API version** | Use v2 (`/onboarding/v2/organizations`) — NOT v1 (`/boarding/v1/registrations`) |
+| **Auth method** | JWT with P12 certificate (reuse existing `buildApiClient()` from `CyberSourceApiClient.java`) |
+| **HTTP client** | New dedicated client for v2 boarding endpoints (separate from payment API client) |
+| **Boarding sequence** | 4 calls: Create Structural → Create Transacting → Activate Structural → Activate Transacting |
+| **Status polling** | Cron job in `tillipay_jobs` to poll `GET /onboarding/v2/organizations/{id}` |
+| **Config storage** | Reuse existing `cybersource_merchant_config` table |
+
+### Database Tables
+
+**cybersource_merchant_config** — stores merchant credentials after activation:
+- `merchant_id`, `cs_org_id`, `cs_transacting_org_id`, `p12_cert_path`, `p12_key_id`, `p12_key_password`, `environment`, `is_active`
+
+**cybersource_merchant_boarding** — tracks boarding lifecycle:
+- `merchant_id`, `registration_id`, `boarding_status`, `cs_organization_id`, `business_name`, `boarding_flow`, `mode`, `is_active`
+
+**cybersource_transaction_log** — audit trail:
+- `merchant_id`, `transaction_type`, `cs_transaction_id`, `request_endpoint`, `response_status`, `http_status_code`, `latency_ms`, `error_message`
