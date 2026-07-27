@@ -1,16 +1,15 @@
 # CyberSource PayFac Workflow Design — TilliPay
----
 ## 1. Summary
 
 TilliPay is expanding its Payment Facilitator (PayFac) model to include **CyberSource** alongside the existing **Fiserv IPG** gateway. The existing KYC onboarding flow (test mode → live mode) is built around IPG. This document defines the equivalent PayFac workflow for CyberSource — how merchants are boarded, verified, activated, and settled.
 
-**Core concept:** TilliPay holds a single parent account (`monay_sandbox` in sandbox, `monay_production` or equivalent in production) with CyberSource. Sub-merchants are created programmatically under this parent using the Boarding API. Payments are processed using TilliPay's portfolio-level credentials with the `v-c-merchant-id` header routing transactions to the correct merchant.
+**Core concept:** TilliPay holds a single parent account (`monay_sandbox` in sandbox, or equivalent in production) with CyberSource. Sub-merchants are created programmatically under this parent using the Boarding API. Payments are processed using TilliPay's portfolio-level credentials with the `v-c-merchant-id` header routing transactions to the correct merchant.
 
-**Gateway selection:** The system must allow merchants to choose whether to use the **IPG(fiserv) flow** or the **CyberSource flow** during onboarding. Both flows share the same KYC/KYB process but diverge at the boarding step.
+**Gateway selection:** The PayFac provider is determined by a `payfac_provider` column in the existing `config` database table (values: `fiserv_ipg` or `cybersource`). This value is read inside `registrationTestMerchants()` to determine which flow to execute. It is changeable via admin API without requiring app restarts.
 
 **Test → Live pattern:** The same boarding APIs are called **twice**:
-1. **Test mode** — structural and transacting MIDs created with `_test` appended (e.g., `merchant_001_test`)
-2. **Live mode** — after all KYC + Persona checks pass, the same structure is created **without** `_test` (e.g., `merchant_001`)
+1. **Test mode** — after KYC page 1 (business info), structural and transacting MIDs are created immediately (e.g., `merchant_001_test`). Merchant can start test payments right away.
+2. **Live mode** — after full KYC + Persona PASS, **new** structural and transacting MIDs are created (e.g., `merchant_001`). Test MIDs are not reused.
 
 > Once a name is used in test, it **cannot** be reused in production. Test and production names must be different.
 ---
@@ -56,6 +55,17 @@ monay_sandbox (Parent ORG )
 | P12 Certificate | Sandbox cert | Production cert (separate) |
 | Card Numbers | Test cards only | Real cards |
 | Settlement | No real fund movement | Real fund movement |
+
+### Two Org ID Variables
+
+Maintain **2 separate org ID variables** (in config/environment):
+
+| Variable | QA / Staging | Production |
+|---|---|---|
+| `test_mode_org_id` | `monay_sandbox` | `monay_sandbox` |
+| `live_mode_org_id` | `monay_sandbox` | production org ID (TBD) |
+
+In QA/staging, both values are `monay_sandbox`. In production, test mode still uses `monay_sandbox` but live mode uses the production org ID (to be provisioned by Visa).
 ---
 
 ## 3. Merchant Onboarding Lifecycle
@@ -64,32 +74,29 @@ monay_sandbox (Parent ORG )
 ```
 Step 1: Merchant Signup
   │  System: reactjs_gps (Portal UI)
-  │  Merchant registers and selects gateway: IPG or CyberSource
+  │  Merchant registers on TilliPay portal
   │
   ▼
-Step 2: KYC Data Collection
+Step 2: KYC Page 1 — Business Info
   │  System: nodejs_gps
-  │  API: POST /v1/kyc/boarding
-  │  Collects: Business info, owner info, bank details, contact info
+  │  API: POST /v1/kyc/business_info
+  │  Collects: Business name, address, MCC, contact info
+  │  Call chain:
+  │    React (KycNewBusiness) → submitKYCApi()
+  │    → Node Route (kyc.js:31) → submitBusinessInfo()
+  │    → Node Controller (kyc.controller.js:82) → saveAccountBusinessInfo()
+  │    → Account Service (account.service.js:153) → registrationTestMerchants()
+  │    → Merchant Service (merchant.service.js:565)
   │
   ▼
-Step 3: Bank Details Tokenization
-  │  System: tilligps_java → Enigma Vault
-  │  Chain: apiKeyGeneration → loginToGPS → generate_ach_token
-  │
-  ▼
-Step 4: KYB Verification (Persona)
-  │  System: Persona (other team)
-  │  Input: Business docs, owner identity, EIN
-  │  Output: PASS / FAIL
-  │  Gate: Boarding CANNOT proceed until Persona returns PASS
-  │
-  ▼
-Step 5: BOARDING — Test Mode (after Persona PASS)
-  │  System: tilligps_java
-  │  API: POST /cybersource/onboard/merchant
-  │  Parent: monay_sandbox
+Step 3: TEST MODE BOARDING (triggered by KYC page 1)
+  │  System: nodejs_gps → tilligps_java
+  │  Trigger: registrationTestMerchants() reads payfac_provider from config table
+  │  If payfac_provider = fiserv_ipg → existing IPG flow (dummy credentials)
+  │  If payfac_provider = cybersource → CyberSource onboard API (below)
+  │  Parent: test_mode_org_id (monay_sandbox)
   │  All names appended with _test
+  │  NOTE: Unlike IPG, CyberSource test mode HITS the actual gateway
   │
   │  Call A: Create Structural MID
   │    Endpoint: POST /onboarding/v2/organizations
@@ -112,39 +119,58 @@ Step 5: BOARDING — Test Mode (after Persona PASS)
   │    Body: { "organizationInformation": { "status": "ACTIVE" } }
   │
   ▼
-Step 6: Poll / Verify Status
+Step 4: Poll / Verify Test MIDs
   │  System: tilligps_java / tillipay_jobs (cron)
   │  API: GET /onboarding/v2/organizations/{organizationId}
-  │  List all: GET /onboarding/v2/organizations?parentOrganizationId=monay_sandbox&offset=0&limit=100
   │  Verify: status → ACTIVE
   │
   ▼
-Step 7: Store Merchant Config (To Be Implemented)
+Step 5: Store Test Merchant Config
   │  System: tilligps_java
   │  Stores: csOrgId, csTransactingOrgId in cybersource_merchant_config
   │  Inherits: P12 credentials from parent (Meta Key)
   │
   ▼
-Step 8: Merchant can process payments
+Step 6: Merchant can process TEST payments
+  │  Payments via: POST /pts/v2/payments
+  │  Header: v-c-merchant-id = {transacting_mid_test}
+  │  NOTE: Hits actual CyberSource gateway (test cards only)
+  │
+  ▼
+Step 7: Complete remaining KYC (pages 2-4)
+  │  System: nodejs_gps
+  │  Collects: Owner info, bank details, additional docs
+  │  Bank details tokenized via Enigma Vault
+  │
+  ▼
+Step 8: KYB Verification (Persona)
+  │  System: Persona (other team)
+  │  Input: Business docs, owner identity, EIN
+  │  Output: PASS / FAIL
+  │  Gate: Live mode CANNOT proceed until Persona returns PASS
+  │
+  ▼
+Step 9: LIVE MODE BOARDING (after Persona PASS + full KYC approval)
+  │  System: tilligps_java
+  │  Parent: live_mode_org_id (monay_sandbox in QA, production org in prod)
+  │  Creates NEW structural + transacting MIDs (test MIDs NOT reused)
+  │  Names WITHOUT _test suffix
+  │
+  │  Call A: Create NEW Structural MID
+  │    POST /onboarding/v2/organizations → {merchant_name}_structural
+  │  Call B: Create NEW Transacting MID
+  │    POST /onboarding/v2/organizations → {merchant_name}_branch1
+  │  Call C: Activate Structural MID → ACTIVE
+  │  Call D: Activate Transacting MID → ACTIVE
+  │
+  ▼
+Step 10: Store Live Merchant Config
+  │  Update cybersource_merchant_config with live MID values
+  │
+  ▼
+Step 11: Merchant can process LIVE payments
      Payments via: POST /pts/v2/payments
-     Header: v-c-merchant-id = {transacting_mid}
-
-═══════════════════════════════════════════════════════════
-  PRODUCTION TRANSITION (future — when moving to production)
-═══════════════════════════════════════════════════════════
-
-  Same 4 boarding API calls (A, B, C, D) repeated but:
-  - Parent: monay_production/TBD (production parent org)
-  - Names WITHOUT _test suffix
-  - Host: api.cybersource.com (not apitest)
-  - Production P12 certificate
-
-  Call A: POST /onboarding/v2/organizations → {merchant_name}_structural
-  Call B: POST /onboarding/v2/organizations → {merchant_name}_branch1
-  Call C: PATCH /onboarding/v2/organizations/{structural_mid} → ACTIVE
-  Call D: PATCH /onboarding/v2/organizations/{transacting_mid} → ACTIVE
-
-  Result: Merchant processes REAL transactions with real cards and settlement
+     Header: v-c-merchant-id = {transacting_mid_live}
 ```
 
 ### Boarding API Calls Per Mode (v2)
@@ -238,12 +264,14 @@ Each boarding (test or live) requires **4 API calls** in sequence:
 | Aspect | IPG (Fiserv) — Existing | CyberSource — New |
 |----|----|----|
 | PayFac model | TilliPay is PayFac on IPG | TilliPay is PayFac on CyberSource |
-| Boarding | Manual credentials | Programmatic via Boarding API |
-| Test mode trigger | After KYC step 1 | After KYC step 1 |
+| Boarding | Manual/hardcoded fake credentials | Programmatic via Boarding API |
+| Test mode trigger | After KYC page 1 | After KYC page 1 |
+| Test mode behavior | Java returns dummy responses, does NOT hit gateway | Hits actual CyberSource gateway (test cards) |
 | Live mode trigger | After full KYC + approval | After full KYC + Persona PASS |
 | Payment API | Fiserv IPG endpoints | CyberSource `/pts/v2/payments` |
+| Determined by | `payfac_provider` column in `config` table | `payfac_provider` column in `config` table |
 
-The merchant's gateway choice determines which boarding flow is triggered at Step 5.
+The `payfac_provider` value is read inside `registrationTestMerchants()` at `merchant.service.js:565` to determine IPG vs CyberSource flow.
 ---
 
 ## 4. KYB Dependency Flow
@@ -256,58 +284,71 @@ The merchant's gateway choice determines which boarding flow is triggered at Ste
                     └────────┬────────┘
                              │
                     ┌────────▼────────┐
-                    │  KYC Collection │
-                    │  (TilliPay)     │
+                    │ KYC Page 1      │
+                    │ (Business Info) │
                     └────────┬────────┘
                              │
-              ┌──────────────┼─────────────┐
-              │              │             │
-     ┌────────▼───┐  ┌───────▼──────┐  ┌───▼──────────┐
-     │  Business  │  │  Owner /     │  │  Bank Account │
-     │  Info      │  │  Principal   │  │  Details      │
-     └────────┬───┘  └───────┬──────┘  └───┬──────────┘
-              │              │              │
-              │              │       ┌──────▼──────┐
-              │              │       │ Enigma Vault │
-              │              │       │ Tokenization │
-              │              │       └──────┬──────┘
-              │              │              │
-              └──────┬───────┴──────────────┘
+                ┌────────────┴────────────┐
+                │                         │
+       ┌────────▼────────┐       ┌────────▼────────┐
+       │ payfac_provider │       │ payfac_provider │
+       │ = fiserv_ipg    │       │ = cybersource   │
+       └────────┬────────┘       └────────┬────────┘
+                │                         │
+       ┌────────▼────────┐       ┌────────▼────────┐
+       │ Existing IPG    │       │ TEST MODE       │
+       │ flow (dummy     │       │ BOARDING        │
+       │ credentials)    │       │ (Structural +   │
+       └────────┬────────┘       │  Transacting)   │
+                │                └────────┬────────┘
+                │                         │
+                └────────────┬────────────┘
+                             │
+                    ┌────────▼────────┐
+                    │ Merchant can    │
+                    │ process TEST    │
+                    │ payments        │
+                    └────────┬────────┘
+                             │
+                    ┌────────▼────────┐
+                    │ Complete KYC    │
+                    │ (pages 2-4)    │
+                    └────────┬────────┘
+                             │
+                    ┌────────▼────────┐
+                    │  Persona KYB    │
+                    └────────┬────────┘
+                             │
+                     ┌───────┴───────┐
+                     │               │
+              ┌──────▼──┐     ┌──────▼──┐
+              │  PASS   │     │  FAIL   │
+              └──────┬──┘     └──────┬──┘
+                     │               │
+           ┌─────────▼──────┐  ┌─────▼────────┐
+           │ LIVE MODE      │  │ Notify       │
+           │ BOARDING       │  │ Merchant     │
+           │ (NEW Structural│  │ (rejected)   │
+           │ + Transacting) │  │              │
+           └─────────┬──────┘  └──────────────┘
                      │
-            ┌────────▼────────┐
-            │  Persona KYB    │
-            └────────┬────────┘
-                     │
-             ┌───────┴───────┐
-             │               │
-      ┌──────▼──┐     ┌──────▼──┐
-      │  PASS   │     │  FAIL   │
-      └──────┬──┘     └──────┬──┘
-             │               │
-   ┌─────────▼──────┐  ┌─────▼────────┐
-   │ BOARDING       │  │ Notify       │
-   │ (Structural +  │  │ Merchant     │
-   │  Transacting   │  │ (rejected)   │
-   │  MIDs)         │  │              │
-   └─────────┬──────┘  └──────────────┘
-             │
-   ┌─────────▼──────┐
-   │ Merchant can   │
-   │ process        │
-   │ payments       │
-   └────────────────┘
+           ┌─────────▼──────┐
+           │ Merchant can   │
+           │ process LIVE   │
+           │ payments       │
+           └────────────────┘
 ```
 
 ### What Gates What
 
 | Gate | What Must Complete | What It Unlocks |
 |-----|-----|-----|
-| KYC data collection | Business name, address, MCC, contact, owner info | Persona KYB verification |
+| KYC page 1 (business info) | Business name, address, MCC, contact | Test mode boarding (CyberSource) or dummy creds (IPG) |
+| Test MIDs created | Calls A, B, C, D success | Test payment processing |
+| Remaining KYC (pages 2-4) | Owner info, bank details, docs | Persona KYB verification |
 | Bank details tokenization | Enigma Vault tokenization | Bank account stored for settlement |
-| Persona KYB PASS | Business verification, owner identity | CyberSource boarding |
-| Structural MID created | Call A success | Transacting MID creation (Call B) |
-| Transacting MID created | Call B success | Activation (Calls C, D) |
-| MIDs activated | Calls C, D success | Payment processing |
+| Persona KYB PASS | Business verification, owner identity | Live mode boarding |
+| Live MIDs created | NEW Calls A, B, C, D success | Live payment processing |
 
 ### Data Mapping: KYC → CyberSource Boarding
 
@@ -329,7 +370,7 @@ The merchant's gateway choice determines which boarding flow is triggered at Ste
 ### Flow
 ```
 ┌──────────┐     ┌──────────┐     ┌──────────────┐     ┌───────────┐
-│ Customer │────▶│ Authorize│────▶│ Capture     │────▶│ Batch     │
+│ Customer │────>│ Authorize│────>│ Capture      │────>│ Batch     │
 │ Payment  │     │ (201)    │     │ (201)        │     │ Close     │
 └──────────┘     └──────────┘     └──────────────┘     └─────┬─────┘
                                                              │
@@ -520,10 +561,11 @@ The same APIs are called **twice** — this is the core PayFac pattern for Cyber
 
 | | Test Mode | Live Mode |
 |---|---|---|
-| **When** | After Persona PASS | After full KYC + Persona PASS + approval |
-| **Parent Org** | `monay_sandbox` | `monay_production` (TBD) |
-| **Structural MID name** | `{merchant}_structural_test` | `{merchant}_structural` |
-| **Transacting MID name** | `{merchant}_branch1_test` | `{merchant}_branch1` |
+| **When** | After KYC page 1 (business info) | After full KYC + Persona PASS |
+| **Parent Org** | `test_mode_org_id` (`monay_sandbox`) | `live_mode_org_id` (`monay_sandbox` in QA, production org in prod) |
+| **Structural MID name** | `{merchant}_structural_test` | `{merchant}_structural` (NEW, not reused from test) |
+| **Transacting MID name** | `{merchant}_branch1_test` | `{merchant}_branch1` (NEW, not reused from test) |
+| **Hits gateway** | Yes — actual CyberSource gateway | Yes — actual CyberSource gateway |
 | **Can process payments** | Yes — test cards only | Yes — real cards |
 | **Settlement** | No real funds | Real fund movement |
 ---
@@ -564,25 +606,44 @@ The same APIs are called **twice** — this is the core PayFac pattern for Cyber
 | `MerchantOnboardingResponse.java` | Output DTO with structural/transacting MID info | To be created |
 | `CyberSourceMerchantBoardingEntity.java` | Boarding record persistence (tracks lifecycle) | To be created |
 
+### Node.js Integration Point
+
+The CyberSource onboarding call is triggered from the existing KYC flow:
+```
+POST /v1/kyc/business_info
+  → React: KycNewBusiness (new-business-info/index.js:156)
+  → Node Route: kyc.js:31 → submitBusinessInfo()
+  → Node Controller: kyc.controller.js:82 → saveAccountBusinessInfo()
+  → Account Service: account.service.js:153 → registrationTestMerchants()
+  → Merchant Service: merchant.service.js:565
+      ├── If payfac_provider = fiserv_ipg:
+      │     registerMerchant() → Java POST /gps/v2/merchant/registration
+      │     saveMainMerchantCredentials() → apiKeyGeneration()
+      │     registerSubMerchantForTest() → hardcoded fake credentials
+      └── If payfac_provider = cybersource:  ← NEW
+            Call Java CyberSource onboard API
+            Create structural MID + transacting MID
+```
+
+### PayFac Provider Flag
+
+| Item | Detail |
+|---|---|
+| **Table** | `config` (existing) |
+| **New column** | `payfac_provider` |
+| **Values** | `fiserv_ipg` or `cybersource` |
+| **Read at** | `registrationTestMerchants()` in `merchant.service.js:565` |
+| **Changeable via** | Admin API (no app restart needed) |
+
 ### Existing Files (Already in Codebase — Payment Processing Only)
 
 | File | Purpose | Status |
 |---|---|---|
 | `CyberSourceApiClient.java` | Payment processing (`processPayment()`, `refundPayment()`, etc.), JWT/P12 auth via `buildApiClient()` | Exists (payments only) |
 | `CyberSourceMerchantConfigEntity.java` | Merchant credentials storage | Exists |
-| `nodejs_gps/src/routes/boarding/index.js` | Node boarding routes (KYC data collection) | Exists |
-| `nodejs_gps/src/modules/boarding/boarding.service.js` | Node boarding service | Exists |
-
-### Key Implementation Decisions
-
-| Decision | Approach |
-|---|---|
-| **API version** | Use v2 (`/onboarding/v2/organizations`) — NOT v1 (`/boarding/v1/registrations`) |
-| **Auth method** | JWT with P12 certificate (reuse existing `buildApiClient()` from `CyberSourceApiClient.java`) |
-| **HTTP client** | New dedicated client for v2 boarding endpoints (separate from payment API client) |
-| **Boarding sequence** | 4 calls: Create Structural → Create Transacting → Activate Structural → Activate Transacting |
-| **Status polling** | Cron job in `tillipay_jobs` to poll `GET /onboarding/v2/organizations/{id}` |
-| **Config storage** | Reuse existing `cybersource_merchant_config` table |
+| `nodejs_gps/src/modules/merchant/merchant.service.js` | `registrationTestMerchants()` at line 565 — integration point | Exists (to be modified) |
+| `nodejs_gps/src/modules/account/account.service.js` | `saveAccountBusinessInfo()` calls `registrationTestMerchants()` | Exists |
+| `nodejs_gps/src/modules/kyc/kyc.controller.js` | `submitBusinessInfo()` handler | Exists |
 
 ### Database Tables
 
