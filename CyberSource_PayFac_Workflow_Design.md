@@ -312,7 +312,7 @@ The `payfac_provider` value is read inside `registrationTestMerchants()` at `mer
                              │
                     ┌────────▼────────┐
                     │ Complete KYC    │
-                    │ (pages 2-4)    │
+                    │ (pages 2-4)     │
                     └────────┬────────┘
                              │
                     ┌────────▼────────┐
@@ -366,7 +366,6 @@ The `payfac_provider` value is read inside `registrationTestMerchants()` at `mer
 | Bank account/routing | Tokenized via Enigma; used for settlement, not in boarding payload |
 
 ## 5. Settlement Workflow
-
 ### Flow
 ```
 ┌──────────┐     ┌──────────┐     ┌──────────────┐     ┌───────────┐
@@ -446,17 +445,6 @@ The transacting MID is the one created during boarding (e.g., `merchant_a_branch
 | Reporting | Merchant dashboard: transactions, settlements, payouts |
 | Reconciliation | Match CyberSource settlement reports with internal records |
 
-### Settlement Timing
-
-| Event | Timeline |
-|---|---|
-| Authorization | Immediate |
-| Capture | Same day or at fulfillment |
-| Batch close | End of day (automatic) |
-| Processor settlement | T+1 business day |
-| Funds in TilliPay account | T+1 to T+2 business days |
-| Merchant payout | T+2 to T+3 business days (configurable) |
----
 
 ## 6. Merchant Activation Process
 
@@ -537,23 +525,12 @@ PATCH /onboarding/v2/organizations/{organizationId}
 ```
 
 ### What Should Happen at Activation (To Be Implemented)
-
 The activation flow needs to be built as a new service:
 1. Call `PATCH /onboarding/v2/organizations/{id}` with `{ "organizationInformation": { "status": "ACTIVE" } }` for both structural and transacting MIDs
 2. Poll CyberSource via `GET /onboarding/v2/organizations/{id}` to verify status
 3. On `ACTIVE` → store merchant config in `cybersource_merchant_config` table (csOrgId, csTransactingOrgId)
 4. Inherit P12 credentials from parent config (Meta Key — merchant never needs own keys)
 5. Merchant can now process payments
-
-### Manual Steps (Not Automatable)
-
-| Item | How | Who |
-|---|---|---|
-| TRID assignment | Request via Visa Client Services | Sriram / Visa |
-| MLE key provisioning | Via EBC at transacting-MID level | Sriram / Visa |
-| Amex SE Number | Manual Amex process | Sriram / Visa |
-| Boarding package configuration | Via EBC or Visa Client Services | Sriram / Visa |
-| Production parent org creation | Visa provisions `monay_production` (or equivalent) | Visa Client Services |
 
 ### Test → Live Transition 
 
@@ -624,7 +601,6 @@ POST /v1/kyc/business_info
             Call Java CyberSource onboard API
             Create structural MID + transacting MID
 ```
-
 ### PayFac Provider Flag
 
 | Item | Detail |
@@ -635,15 +611,70 @@ POST /v1/kyc/business_info
 | **Read at** | `registrationTestMerchants()` in `merchant.service.js:565` |
 | **Changeable via** | Admin API (no app restart needed) |
 
-### Existing Files (Already in Codebase — Payment Processing Only)
+### Payment Gateway — Where the Value Comes From
 
-| File | Purpose | Status |
+The admin portal's **Main Merchant Details** page shows a Payment Gateway dropdown. The value displayed in the `getMerchantDetails` API response originates from:
+
+| Layer | File | Detail |
 |---|---|---|
-| `CyberSourceApiClient.java` | Payment processing (`processPayment()`, `refundPayment()`, etc.), JWT/P12 auth via `buildApiClient()` | Exists (payments only) |
-| `CyberSourceMerchantConfigEntity.java` | Merchant credentials storage | Exists |
-| `nodejs_gps/src/modules/merchant/merchant.service.js` | `registrationTestMerchants()` at line 565 — integration point | Exists (to be modified) |
-| `nodejs_gps/src/modules/account/account.service.js` | `saveAccountBusinessInfo()` calls `registrationTestMerchants()` | Exists |
-| `nodejs_gps/src/modules/kyc/kyc.controller.js` | `submitBusinessInfo()` handler | Exists |
+| **Database table** | `account_config` | Column `payment_gateway` (STRING) — stores the gateway per merchant |
+| **Model default** | `nodejs_gps/src/db/models/account_config.js:42` | `defaultValue: 'FISERV_IPG'` — set at Sequelize model level |
+| **Sub-merchant inheritance** | `nodejs_gps/src/db/models/sub_merchant.js:55` | `payment_gateway` (STRING, no default) — inherits from `account_config` if NULL |
+| **Inheritance logic** | `nodejs_gps/src/modules/merchant/merchant.service.js:791-796` | Sub-merchants get `payment_gateway` from `account_config` when their own value is NULL |
+| **Admin UI (read)** | `gps_admin/src/layouts/admin/sub-merchants/components/mainMerchantDetails/index.js:368-399` | Payment Gateway dropdown (`<Select>` component) |
+| **Admin UI (update)** | `gps_admin/src/apis/subMerchants.js` → `Fun_updateSubMerchant_api()` | Sends `PUT` with `payment_gateway` field |
+| **Admin API endpoint** | `nodejs_gps/src/routes/auth/admin.js:535` | `PUT /v1/admin/update/submerchant/share_link/max_amount` |
+| **Admin service** | `nodejs_gps/src/modules/admin/admin.service.js:1341-1390` | Validates gateway against `US_PAYMENT_GATEWAY_TYPE` or `IND_PAYMENT_GATEWAY_TYPE`, updates `account_config` |
+| **Constants** | `nodejs_gps/src/utils/constants.js` | `PAYMENT_GATEWAY` object — currently includes: `FISERV_IPG`, `FISERV_BILLPAY`, `MERCHANT_E`, `SNAP_PAY`, etc. |
+| **Redux initial state** | `gps_admin/src/store/slices/profile/index.js:5` | `paymentGateway: "FISERV_IPG"` — frontend default |
+
+**Key point:** The `payment_gateway` value is a **Node.js concept** — stored in the `account_config` table, defaulted at the Sequelize model level, and served by the Node.js `getMerchantDetails` API. It is NOT set by Java.
+
+### Before CyberSource (Current State)
+- Every new merchant gets `payment_gateway = 'FISERV_IPG'` automatically (hardcoded default in `account_config.js:42`)
+- Admin dropdown shows `FISERV_IPG` as default
+- All sub-merchants inherit `FISERV_IPG`
+- When merchant goes live, admin manually changes gateway to `BILLPAY`, `MERCHANT_E`, `SNAP_PAY` etc. based on where they onboard
+
+### After CyberSource (New Behavior)
+- System reads `payfac_provider` from config table
+- If `payfac_provider = fiserv_ipg` → default stays `FISERV_IPG` (same as today)
+- If `payfac_provider = cybersource` → default becomes `CYBERSOURCE` for new merchants
+- Admin can still manually change the gateway later if needed
+- `CYBERSOURCE` needs to be added to the constants and dropdown (doesn't exist yet)
+
+### How the Gateway Value Flows
+```
+New Merchant Signup
+  │
+  ▼
+Read payfac_provider from config table
+  │
+  ├── payfac_provider = fiserv_ipg
+  │     → account_config.payment_gateway = 'FISERV_IPG' (current behavior)
+  │
+  └── payfac_provider = cybersource
+        → account_config.payment_gateway = 'CYBERSOURCE' (new behavior)
+  │
+  ▼
+Admin views Main Merchant Details
+  │  GET /v1/merchant/getMerchantDetails?account_id=...&origin=US
+  │  → reads account_config.payment_gateway → returns gateway value
+  │
+  ▼
+Admin can override gateway later from Main Merchant Details dropdown
+  │  PUT /v1/admin/update/submerchant/share_link/max_amount
+  │  → validates against PAYMENT_GATEWAY constants
+  │  → updates account_config.payment_gateway
+  │
+  ▼
+Sub-merchants inherit gateway
+  │  merchant.service.js:791-796 applies account_config.payment_gateway
+  │  to any sub_merchant where payment_gateway is NULL
+```
+
+> **Note:** The merchant does NOT choose the gateway — TilliPay assigns it. When `payfac_provider` is set to `cybersource` in the config table, new merchants should automatically get `payment_gateway = 'CYBERSOURCE'` as their default.
+
 
 ### Database Tables
 
