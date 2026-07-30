@@ -684,5 +684,43 @@ Sub-merchants inherit gateway
 **cybersource_merchant_boarding** — tracks boarding lifecycle:
 - `merchant_id`, `registration_id`, `boarding_status`, `cs_organization_id`, `business_name`, `boarding_flow`, `mode`, `is_active`
 
-**cybersource_transaction_log** — audit trail:
-- `merchant_id`, `transaction_type`, `cs_transaction_id`, `request_endpoint`, `response_status`, `http_status_code`, `latency_ms`, `error_message`
+**transactionlog_cybersource** — transaction log (follows existing naming: `transactionlog_fiserv`, `transactionlog_bill_pay`, `transactionlog_snap_pay`, etc.):
+- `merchant_id`, `transaction_type`, `cs_transaction_id`, `client_req_id`, `request_endpoint`, `response_status`, `http_status_code`, `latency_ms`, `error_message`
+
+**cybersource_transaction_log_rr** — request-response detail log (follows existing pattern: `ipg_transaction_log_rr`, `snappay_transaction_log_rr`, etc.):
+- Stores full request/response payloads between Node, Java, and CyberSource gateway
+- Used by the admin Unzip feature to extract and debug transactions
+
+### Unzip Transaction Feature (Admin Portal)
+
+The admin portal has an **Unzip** page (`gps_admin/src/layouts/admin/unzip/index.jsx`) that allows extracting request/response data for debugging. CyberSource must be integrated into this existing feature.
+
+**How Unzip works today:**
+1. Admin enters a sub-merchant ID → clicks "Get Tables"
+2. A dropdown shows available transaction log tables (e.g., `transactionlog_fiserv`, `transactionlog_bill_pay`, `transactionlog_snap_pay`.....)
+3. Admin selects a table → field dropdown populates (e.g., `client_req_id`)
+4. Admin pastes a value (e.g., client request ID) → clicks "Extract"
+5. System returns all request/response data between Node, Java, and the gateway for that transaction
+
+**What needs to be added for CyberSource:**
+
+| Change | File | Detail |
+|---|---|---|
+| Create transaction log table | Database | `transactionlog_cybersource` — follows existing naming convention |
+| Create RR table | Database | `cybersource_transaction_log_rr` — stores request/response payloads |
+| Create Java entity | `TransactionlogCybersource.java` | Entity for `transactionlog_cybersource` (follow `TransactionlogFiserv.java` pattern) |
+| Create RR entity | `CybersourceTransactionLogRREntity.java` | Entity for `cybersource_transaction_log_rr` (follow `IPGTransactionRREntity.java` pattern) |
+| Add to unzip mapping | `TransactionUnzipDetailsService.java:177-191` | Add `childTables.put("transactionlog_cybersource", "cybersource_transaction_log_rr")` |
+| Table appears in dropdown | Automatic | Once the table and mapping exist, it will appear in the admin Unzip page dropdown |
+
+**Existing unzip table mapping (in `TransactionUnzipDetailsService.java`):**
+```
+transactionlog_fiserv         → ipg_transaction_log_rr
+transactionlog_bill_pay       → bp_transaction_log_rr
+transactionlog_snap_pay       → snappay_transaction_log_rr
+transactionlog_commerce_hub   → ch_transaction_log_rr
+transactionlog_merchant_e     → merchante_transaction_log_rr
+transactionlog_paya           → paya_transaction_log_rr
+transactionlog_paymentus      → paymentus_transaction_log_rr
+transactionlog_cybersource    → cybersource_transaction_log_rr  ← NEW
+```
